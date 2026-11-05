@@ -1,0 +1,590 @@
+import collections
+import concurrent.futures
+import io
+import json
+import math
+import multiprocessing
+import os
+import queue
+import random
+import shutil
+import threading
+import zlib
+
+import huggingface_hub
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pyworld
+import scipy.signal
+import soundfile as sf
+import torch
+import torch.multiprocessing as mp
+from tqdm.auto import tqdm
+
+from config import Config
+
+FS = huggingface_hub.HfFileSystem()
+AVERAGE_SECONDS = 5.5
+ROWS_PER_GROUP = 32
+TARGET_SCHEMA = pa.schema(
+    [
+        ("uid", pa.string()),
+        ("speaker", pa.string()),
+        ("text", pa.string()),
+        ("audio", pa.binary()),
+    ]
+)
+PAIR_SCHEMA = pa.schema(
+    [
+        ("uid", pa.string()),
+        ("speaker", pa.string()),
+        ("speaker_index", pa.int32()),
+        ("text", pa.string()),
+        ("target", pa.binary()),
+        ("sources", pa.list_(pa.binary())),
+        ("kinds", pa.list_(pa.string())),
+    ]
+)
+
+
+def resample(audio, rate, target):
+    if rate == target:
+        return audio.astype(np.float32)
+    g = math.gcd(rate, target)
+    return scipy.signal.resample_poly(audio, target // g, rate // g).astype(np.float32)
+
+
+def fit(audio, length):
+    return np.pad(audio, (0, max(0, length - len(audio))))[:length]
+
+
+def encode(audio, rate):
+    buffer = io.BytesIO()
+    sf.write(buffer, np.clip(audio, -1, 1), rate, format="FLAC", subtype="PCM_16")
+    return buffer.getvalue()
+
+
+def decode(data):
+    return sf.read(io.BytesIO(data), dtype="float32")[0]
+
+
+def prepare(raw, config):
+    audio, rate = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+    audio = resample(audio.mean(1), rate, config.sample_rate)
+    frame = config.sample_rate // 50
+    if len(audio) < max(frame, config.min_seconds * config.sample_rate):
+        return None
+    db = 20 * np.log10(
+        np.sqrt(
+            np.mean(audio[: len(audio) // frame * frame].reshape(-1, frame) ** 2, 1)
+        )
+        + 1e-8
+    )
+    keep = np.flatnonzero(db > db.max() - 40)
+    audio = audio[keep[0] * frame : (keep[-1] + 1) * frame]
+    return (
+        audio
+        if config.min_seconds * config.sample_rate
+        <= len(audio)
+        <= config.max_seconds * config.sample_rate
+        else None
+    )
+
+
+def bounded_map(fn, items, workers):
+    with concurrent.futures.ThreadPoolExecutor(workers) as executor:
+        pending = collections.deque()
+        for item in items:
+            pending.append(executor.submit(fn, item))
+            if len(pending) > workers:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
+def read_group(key, columns):
+    with FS.open(key[0]) as f:
+        return pq.ParquetFile(f).read_row_group(key[1], columns=columns).to_pydict()
+
+
+def row_groups(path):
+    with FS.open(path) as f:
+        return [(path, g) for g in range(pq.ParquetFile(f).num_row_groups)]
+
+
+def index_split(config, split):
+    groups = [
+        key
+        for keys in bounded_map(
+            row_groups,
+            sorted(FS.glob(f"datasets/{config.dataset}/data/{split}/*.parquet")),
+            8,
+        )
+        for key in keys
+    ]
+    return [
+        dict(path=key[0], group=key[1], row=i, speaker=str(s), uid=u)
+        for key, table in zip(
+            groups,
+            tqdm(
+                bounded_map(lambda k: read_group(k, ["speaker_id", "id"]), groups, 8),
+                total=len(groups),
+                desc=f"indexing {split}",
+            ),
+        )
+        for i, (s, u) in enumerate(zip(table["speaker_id"], table["id"]))
+    ]
+
+
+def ranked_speakers(rows, count):
+    counts = collections.Counter(r["speaker"] for r in rows)
+    return sorted(counts, key=lambda s: (-counts[s], s))[:count]
+
+
+def stream_audio(config, rows, quota):
+    used, picked = collections.Counter(), collections.defaultdict(list)
+    for r in rows:
+        if used[r["speaker"]] < quota.get(r["speaker"], 0):
+            used[r["speaker"]] += 1
+            picked[(r["path"], r["group"])].append(r)
+
+    def load(key):
+        table = read_group(key, ["audio", "text_normalized"])
+        return [
+            (
+                r,
+                table["text_normalized"][r["row"]],
+                prepare(table["audio"][r["row"]]["bytes"], config),
+            )
+            for r in picked[key]
+        ]
+
+    for items in bounded_map(load, list(picked), 4):
+        yield from ((r, text, audio) for r, text, audio in items if audio is not None)
+
+
+def capped(config, rows, speakers, seconds, desc):
+    quota = int(seconds / AVERAGE_SECONDS * 1.5) + 4
+    totals = collections.Counter()
+    for r, text, audio in tqdm(
+        stream_audio(config, rows, {s: quota for s in speakers}), desc=desc
+    ):
+        if totals[r["speaker"]] < seconds:
+            totals[r["speaker"]] += len(audio) / config.sample_rate
+            yield r, text, audio
+
+
+def export_targets(config):
+    if (config.data_dir / "targets.json").exists():
+        return
+    shutil.rmtree(config.data_dir / "targets", ignore_errors=True)
+    (config.data_dir / "targets").mkdir(parents=True)
+    rows = [r for split in config.train_splits for r in index_split(config, split)]
+    speakers = sorted(ranked_speakers(rows, config.speakers))
+    planned = len(speakers) * config.minutes_per_speaker * 60 / AVERAGE_SECONDS
+    shard_counts = dict(
+        train=max(1, round(planned * (1 - config.val_share) / config.clips_per_shard)),
+        val=max(1, round(planned * config.val_share / config.clips_per_shard)),
+    )
+    writers, buffers = {}, collections.defaultdict(list)
+
+    def flush(name):
+        if name not in writers:
+            writers[name] = pq.ParquetWriter(
+                config.data_dir / "targets" / f"{name}.parquet", TARGET_SCHEMA
+            )
+        writers[name].write_table(
+            pa.Table.from_pylist(buffers.pop(name), TARGET_SCHEMA)
+        )
+
+    for r, text, audio in capped(
+        config, rows, speakers, config.minutes_per_speaker * 60, "target clips"
+    ):
+        h = zlib.crc32(r["uid"].encode())
+        split = "val" if h % 10000 < config.val_share * 10000 else "train"
+        name = f"{split}-{h // 10000 % shard_counts[split]:05d}"
+        buffers[name].append(
+            dict(
+                uid=r["uid"],
+                speaker=r["speaker"],
+                text=text,
+                audio=encode(audio, config.sample_rate),
+            )
+        )
+        if len(buffers[name]) >= ROWS_PER_GROUP:
+            flush(name)
+    for name in list(buffers):
+        flush(name)
+    for writer in writers.values():
+        writer.close()
+
+    reference_rows = index_split(config, config.reference_split)
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                dict(speaker=r["speaker"], audio=encode(audio, config.sample_rate))
+                for r, _, audio in capped(
+                    config,
+                    reference_rows,
+                    ranked_speakers(reference_rows, config.reference_speakers),
+                    config.reference_minutes * 60,
+                    "teacher reference clips",
+                )
+            ]
+        ),
+        config.data_dir / "references.parquet",
+    )
+    sample_rows = index_split(config, config.sample_split)
+    sample_speakers = random.Random(config.seed).sample(
+        sorted(set(r["speaker"] for r in sample_rows)), config.sample_clips
+    )
+    samples = {}
+    for r, text, audio in stream_audio(
+        config, sample_rows, {s: 8 for s in sample_speakers}
+    ):
+        if (
+            r["speaker"] not in samples
+            and config.sample_seconds[0]
+            <= len(audio) / config.sample_rate
+            <= config.sample_seconds[1]
+        ):
+            samples[r["speaker"]] = dict(
+                uid=r["uid"],
+                speaker=r["speaker"],
+                text=text,
+                audio=encode(audio, config.sample_rate),
+            )
+    pq.write_table(
+        pa.Table.from_pylist(list(samples.values())),
+        config.data_dir / "samples.parquet",
+    )
+    (config.data_dir / "speakers.json").write_text(json.dumps(speakers))
+    (config.data_dir / "targets.json").write_text(
+        json.dumps(dict(shards=sorted(writers)))
+    )
+
+
+def peaking(freq, gain_db, q, rate):
+    a, w = 10 ** (gain_db / 40), 2 * math.pi * freq / rate
+    alpha = math.sin(w) / (2 * q)
+    den = np.array([1 + alpha / a, -2 * math.cos(w), 1 - alpha / a])
+    return (
+        np.array([1 + alpha * a, -2 * math.cos(w), 1 - alpha * a]) / den[0],
+        den / den[0],
+    )
+
+
+def dsp_source(audio, rate, seed):
+    rng = np.random.default_rng(seed)
+    x = audio.astype(np.float64)
+    if rng.random() < 0.85:
+        f0, t = pyworld.dio(x, rate, frame_period=5.0)
+        f0 = pyworld.stonemask(x, f0, t, rate)
+        sp, ap = pyworld.cheaptrick(x, f0, t, rate), pyworld.d4c(x, f0, t, rate)
+        bins, alpha = np.arange(sp.shape[1]), 2 ** rng.uniform(-0.3, 0.3)
+        x = pyworld.synthesize(
+            f0 * 2 ** (rng.uniform(-8, 8) / 12),
+            np.ascontiguousarray([np.interp(bins / alpha, bins, row) for row in sp]),
+            ap,
+            rate,
+            5.0,
+        )
+    for _ in range(rng.integers(0, 4)):
+        x = scipy.signal.lfilter(
+            *peaking(
+                rng.uniform(100, 8000), rng.uniform(-10, 10), rng.uniform(0.5, 2), rate
+            ),
+            x,
+        )
+    if rng.random() < 0.3:
+        rir = rng.standard_normal(int(rng.uniform(0.15, 0.8) * rate))
+        rir *= np.exp(-6.9 * np.arange(len(rir)) / len(rir)) * rng.uniform(0.05, 0.4)
+        rir[0] += 1
+        x = scipy.signal.fftconvolve(x, rir / np.sqrt((rir**2).sum()))[: len(x)]
+    if rng.random() < 0.3:
+        up = int(rng.choice([1, 2]))
+        x = scipy.signal.resample_poly(scipy.signal.resample_poly(x, up, 3), 3, up)
+        if rng.random() < 0.5:
+            mu = (
+                np.sign(x)
+                * np.log1p(255 * np.clip(np.abs(x) / (np.abs(x).max() + 1e-8), 0, 1))
+                / np.log1p(255)
+            )
+            mu = np.round((mu + 1) * 127.5) / 127.5 - 1
+            x = np.sign(mu) * np.expm1(np.abs(mu) * np.log1p(255)) / 255
+    if rng.random() < 0.5:
+        noise = scipy.signal.lfilter(
+            [1], [1, -rng.uniform(0, 0.98)], rng.standard_normal(len(x))
+        )
+        x = x + noise * np.sqrt(
+            (x**2).mean()
+            / ((noise**2).mean() + 1e-12)
+            / 10 ** (rng.uniform(10, 40) / 10)
+        )
+    return (
+        fit(x, len(audio)) / (np.abs(x).max() + 1e-8) * rng.uniform(0.3, 0.95)
+    ).astype(np.float32)
+
+
+class Teachers:
+    def __init__(self, config, device):
+        os.environ["COQUI_TOS_AGREED"] = "1"
+        from TTS.api import TTS
+
+        self.config, self.device = config, device
+        self.models = {
+            path.rsplit("/", 1)[-1]: TTS(path).to(device) for path in config.teachers
+        }
+        for m in self.models.values():
+            m.voice_converter.vc_model.to(device).eval()
+            if m.voice_converter.vocoder_model is not None:
+                m.voice_converter.vocoder_model.to(device).eval()
+        self.input_rates = {
+            name: (
+                m.voice_converter.vc_model.config.audio.sample_rate
+                if name == "knnvc"
+                else m.voice_converter.vc_model.config.audio.input_sample_rate
+            )
+            for name, m in self.models.items()
+        }
+        clips = collections.defaultdict(list)
+        for r in pq.read_table(config.data_dir / "references.parquet").to_pylist():
+            clips[r["speaker"]].append(decode(r["audio"]))
+        self.speakers = sorted(clips)
+        rng = random.Random(config.seed)
+        self.references = {
+            name: {
+                s: [
+                    torch.from_numpy(
+                        resample(
+                            np.concatenate(rng.sample(c, min(2, len(c)))),
+                            config.sample_rate,
+                            self.input_rates[name],
+                        )
+                    ).to(device)
+                    for _ in range(3)
+                ]
+                for s, c in clips.items()
+            }
+            for name in self.models
+            if name != "knnvc"
+        }
+        self.matching = (
+            {
+                s: self.models["knnvc"].voice_converter.vc_model.get_matching_set(
+                    [
+                        torch.from_numpy(
+                            resample(x, config.sample_rate, self.input_rates["knnvc"])
+                        ).to(device)[None]
+                        for x in c
+                    ],
+                    vad_trigger_level=0,
+                )
+                for s, c in tqdm(
+                    clips.items(), desc="kNN-VC matching sets", leave=False
+                )
+            }
+            if "knnvc" in self.models
+            else {}
+        )
+
+    @torch.inference_mode()
+    def convert(self, name, audio, rng):
+        vc = self.models[name].voice_converter
+        source = torch.from_numpy(
+            resample(audio, self.config.sample_rate, self.input_rates[name])
+        ).to(self.device)
+        speaker = rng.choice(self.speakers)
+        out = (
+            vc.vocoder_model.inference(
+                vc.vc_model.match(
+                    vc.vc_model.get_features(source), self.matching[speaker]
+                )
+            )
+            if name == "knnvc"
+            else vc.vc_model.voice_conversion(
+                source, [rng.choice(self.references[name][speaker])]
+            )
+        )
+        out = resample(
+            torch.as_tensor(out).float().flatten().cpu().numpy(),
+            vc.output_sample_rate,
+            self.config.sample_rate,
+        )
+        return fit(out / max(1.0, float(np.abs(out).max())), len(audio))
+
+
+def pair_worker(rank, config, todo, world, lock):
+    pool = multiprocessing.get_context("fork").Pool(
+        max(1, (os.cpu_count() or 1) // world)
+    )
+    (config.data_dir / "pairs").mkdir(exist_ok=True)
+    device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
+    with lock:
+        teachers = Teachers(config, device)
+    speakers = {
+        s: i
+        for i, s in enumerate(
+            json.loads((config.data_dir / "speakers.json").read_text())
+        )
+    }
+    rng = random.Random(config.seed * 1000 + rank)
+    failures = collections.Counter()
+    bar = tqdm(todo[rank::world], desc=f"pair shards on {device}", position=rank)
+    for name in bar:
+        rows = pq.read_table(
+            config.data_dir / "targets" / f"{name}.parquet"
+        ).to_pylist()
+        audio = [decode(r["audio"]) for r in rows]
+        kinds = [
+            [
+                (
+                    rng.choice(list(teachers.models))
+                    if rng.random() < config.teacher_share
+                    else "dsp"
+                )
+                for _ in range(config.sources_per_clip)
+            ]
+            for _ in rows
+        ]
+        dsp = {
+            (i, k): pool.apply_async(
+                dsp_source, (audio[i], config.sample_rate, rng.randrange(2**31))
+            )
+            for i, row_kinds in enumerate(kinds)
+            for k, kind in enumerate(row_kinds)
+            if kind == "dsp"
+        }
+        sources = [[None] * config.sources_per_clip for _ in rows]
+        for i, row_kinds in enumerate(kinds):
+            for k, kind in enumerate(row_kinds):
+                if kind == "dsp":
+                    continue
+                try:
+                    sources[i][k] = teachers.convert(kind, audio[i], rng)
+                except Exception:
+                    failures[kind] += 1
+                    kinds[i][k] = "dsp"
+                    sources[i][k] = dsp_source(
+                        audio[i], config.sample_rate, rng.randrange(2**31)
+                    )
+        for (i, k), result in dsp.items():
+            sources[i][k] = result.get()
+        temporary = config.data_dir / "pairs" / f"{name}.parquet.tmp"
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    dict(
+                        uid=r["uid"],
+                        speaker=r["speaker"],
+                        speaker_index=speakers[r["speaker"]],
+                        text=r["text"],
+                        target=r["audio"],
+                        sources=[encode(s, config.sample_rate) for s in row_sources],
+                        kinds=row_kinds,
+                    )
+                    for r, row_sources, row_kinds in zip(rows, sources, kinds)
+                ],
+                PAIR_SCHEMA,
+            ),
+            temporary,
+            row_group_size=ROWS_PER_GROUP,
+        )
+        os.replace(temporary, config.data_dir / "pairs" / f"{name}.parquet")
+        (config.data_dir / "targets" / f"{name}.parquet").unlink()
+        bar.set_postfix(teacher_failures=sum(failures.values()))
+    pool.close()
+
+
+def export_pairs(config):
+    todo = [
+        name
+        for name in json.loads((config.data_dir / "targets.json").read_text())["shards"]
+        if not (config.data_dir / "pairs" / f"{name}.parquet").exists()
+    ]
+    if todo:
+        world = max(1, torch.cuda.device_count())
+        mp.spawn(
+            pair_worker,
+            args=(config, todo, world, mp.get_context("spawn").Lock()),
+            nprocs=world,
+        )
+
+
+def build(config):
+    config.data_dir.mkdir(parents=True, exist_ok=True)
+    export_targets(config)
+    export_pairs(config)
+
+
+def load_samples(config):
+    return [
+        dict(r, audio=decode(r["audio"]))
+        for r in pq.read_table(config.data_dir / "samples.parquet").to_pylist()
+    ]
+
+
+class PairStream:
+    def __init__(self, config, split, rank=0, world=1):
+        files = sorted((config.data_dir / "pairs").glob(f"{split}-*.parquet"))
+        self.config, self.files = config, files[rank::world] or files
+        self.seed = config.seed * 1000 + rank
+        self.crop = (config.crop_frames - 1) * config.hop
+        self.crop16 = math.ceil(self.crop * config.wavlm_rate / config.sample_rate)
+
+    def sample(self, row, rng):
+        target = decode(row["target"])
+        start = rng.randint(0, max(0, len(target) - self.crop)) if rng else 0
+        target = target[start : start + self.crop]
+        source = decode(
+            row["sources"][rng.randrange(len(row["sources"])) if rng else 0]
+        )[start : start + self.crop]
+        source16 = resample(source, self.config.sample_rate, self.config.wavlm_rate)
+        return dict(
+            target=fit(target, self.crop),
+            source=fit(source, self.crop),
+            source16=fit(source16, self.crop16),
+            samples=len(target),
+            samples16=len(source16),
+            speaker=row["speaker_index"],
+        )
+
+    def read(self, path):
+        return pq.read_table(
+            path, columns=["speaker_index", "target", "sources"]
+        ).to_pylist()
+
+    def batches(self, batch_size):
+        items = queue.Queue(maxsize=batch_size * 4)
+
+        def produce(seed):
+            rng = random.Random(seed)
+            while True:
+                rows = self.read(rng.choice(self.files))
+                rng.shuffle(rows)
+                for row in rows:
+                    items.put(self.sample(row, rng))
+
+        for t in range(self.config.loader_threads):
+            threading.Thread(
+                target=produce, args=(self.seed * 100 + t,), daemon=True
+            ).start()
+        while True:
+            yield collate([items.get() for _ in range(batch_size)])
+
+    def fixed_batches(self, batch_size, count):
+        items = [
+            self.sample(row, None) for path in self.files for row in self.read(path)
+        ][: batch_size * count]
+        return [
+            collate(items[i : i + batch_size]) for i in range(0, len(items), batch_size)
+        ]
+
+
+def collate(items):
+    return {k: torch.as_tensor(np.stack([it[k] for it in items])) for k in items[0]}
+
+
+if __name__ == "__main__":
+    build(Config())

@@ -1,112 +1,78 @@
-import math
-
 import torch
 import torch.nn.functional as F
+import torchaudio
 import transformers
 from torch import nn
+from transformers.models.encodec import modeling_encodec
 
 
-def mel_filterbank(config):
-    freqs = torch.linspace(0, config.sample_rate // 2, config.n_fft // 2 + 1)
-    points = 700.0 * (
-        10.0
-        ** (
-            torch.linspace(
-                0.0,
-                2595.0 * math.log10(1.0 + (config.sample_rate // 2) / 700.0),
-                config.n_mels + 2,
-            )
-            / 2595.0
-        )
-        - 1.0
-    )
-    slopes = points[None] - freqs[:, None]
-    widths = points[1:] - points[:-1]
-    return torch.clamp(
-        torch.minimum(-slopes[:, :-2] / widths[:-1], slopes[:, 2:] / widths[1:]), min=0
-    )
-
-
-class FeatureExtractor(nn.Module):
+class Codec(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.config = config
-        self.register_buffer(
-            "window", torch.hann_window(config.n_fft), persistent=False
-        )
-        self.register_buffer("filterbank", mel_filterbank(config), persistent=False)
-        self.wavlm = transformers.WavLMModel.from_pretrained(config.wavlm)
-        self.wavlm.encoder.layers = self.wavlm.encoder.layers[: config.wavlm_layer]
-        self.eval().requires_grad_(False)
+        codec = transformers.EncodecModel.from_pretrained(config.codec)
+        self.encoder, self.decoder = codec.encoder, codec.decoder
+        self.train().requires_grad_(False)
 
-    def train(self, mode=True):
-        return super().train(False)
-
-    def mel(self, audio):
-        with torch.autocast(audio.device.type, enabled=False):
-            return torch.log(
-                torch.clamp(
-                    self.filterbank.T
-                    @ torch.stft(
-                        audio.float(),
-                        self.config.n_fft,
-                        self.config.hop,
-                        window=self.window,
-                        center=True,
-                        pad_mode="reflect",
-                        return_complex=True,
-                    ).abs(),
-                    min=1e-7,
+    def layer(self, module, x, state):
+        if isinstance(module, modeling_encodec.EncodecConv1d):
+            pad = int(module.padding_total)
+            if pad:
+                previous = state.get(module)
+                x = torch.cat(
+                    [
+                        (
+                            x.new_zeros(*x.shape[:2], pad)
+                            if previous is None
+                            else previous
+                        ),
+                        x,
+                    ],
+                    -1,
                 )
-            ).transpose(1, 2)
+                state[module] = x[..., x.shape[-1] - pad :]
+            return module.conv(x)
+        if isinstance(module, modeling_encodec.EncodecConvTranspose1d):
+            length = x.shape[-1] * module.conv.stride[0]
+            y = module.conv(x)
+            if module in state:
+                tail = state[module]
+                y = torch.cat(
+                    [y[..., : tail.shape[-1]] + tail, y[..., tail.shape[-1] :]], -1
+                )
+            state[module] = y[..., length:] - module.conv.bias[:, None]
+            return y[..., :length]
+        if isinstance(module, modeling_encodec.EncodecLSTM):
+            x = x.permute(2, 0, 1)
+            y, state[module] = module.lstm(x, state.get(module))
+            return (y + x).permute(1, 2, 0)
+        if isinstance(module, modeling_encodec.EncodecResnetBlock):
+            y = x
+            for inner in module.block:
+                y = self.layer(inner, y, state)
+            return self.layer(module.shortcut, x, state) + y
+        return module(x)
 
-    def wavlm_features(self, audio16, lengths16, frames):
-        mask = (
-            torch.arange(audio16.shape[1], device=audio16.device)[None]
-            < lengths16[:, None]
-        )
-        count = lengths16[:, None].float()
-        mean = (audio16 * mask).sum(1, keepdim=True) / count
-        std = torch.sqrt(
-            (((audio16 - mean) * mask) ** 2).sum(1, keepdim=True) / count + 1e-7
-        )
-        hidden = self.wavlm(
-            (audio16 - mean) / std * mask, attention_mask=mask.long()
-        ).last_hidden_state.float()
-        pos = (
-            (
-                torch.arange(frames, device=hidden.device)
-                * self.config.hop
-                / self.config.sample_rate
-                * self.config.wavlm_rate
-                - 200
-            )
-            / 320
-        ).clamp(0, hidden.shape[1] - 1)
-        lo = pos.floor().long()
-        w = (pos - lo)[None, :, None]
-        return (
-            hidden[:, lo] * (1 - w)
-            + hidden[:, (lo + 1).clamp(max=hidden.shape[1] - 1)] * w
-        )
+    def run(self, layers, x, state):
+        with torch.autocast(x.device.type, enabled=False):
+            x = x.float()
+            for module in layers:
+                x = self.layer(module, x, state)
+            return x
 
     @torch.no_grad()
-    def forward(self, batch):
-        target, source = self.mel(batch["target"]), self.mel(batch["source"])
-        return (
-            source,
-            self.wavlm_features(batch["source16"], batch["samples16"], source.shape[1]),
-            target,
-            torch.arange(source.shape[1], device=source.device)[None]
-            < (batch["samples"] // self.config.hop + 1)[:, None],
-        )
+    def encode(self, audio, state):
+        return self.run(self.encoder.layers, audio[:, None], state).transpose(1, 2)
+
+    def decode(self, latents, state):
+        return self.run(self.decoder.layers, latents.transpose(1, 2), state)[:, 0]
 
 
-def rope_tables(length, dim, device):
-    freqs = torch.arange(length, device=device).float()[:, None] / 10000 ** (
-        torch.arange(0, dim, 2, device=device).float() / dim
+def rope_tables(positions, dim):
+    angles = positions.double()[:, None] / 10000 ** (
+        torch.arange(0, dim, 2, device=positions.device).double() / dim
     )
-    return torch.cat([freqs, freqs], -1).cos(), torch.cat([freqs, freqs], -1).sin()
+    angles = torch.cat([angles, angles], -1)
+    return angles.cos().float(), angles.sin().float()
 
 
 def rope(x, tables):
@@ -114,16 +80,6 @@ def rope(x, tables):
     return x * tables[0].to(x.dtype) + torch.cat(
         [-x[..., half:], x[..., :half]], -1
     ) * tables[1].to(x.dtype)
-
-
-def window_weights(start, end, length, overlap, device):
-    w = torch.ones(end - start, device=device)
-    ramp = torch.linspace(1e-3, 1, min(overlap, end - start), device=device)
-    if start > 0:
-        w[: len(ramp)] = ramp
-    if end < length:
-        w[-len(ramp) :] = torch.minimum(w[-len(ramp) :], ramp.flip(0))
-    return w
 
 
 class Block(nn.Module):
@@ -139,7 +95,7 @@ class Block(nn.Module):
         nn.init.zeros_(self.ada.weight)
         nn.init.zeros_(self.ada.bias)
 
-    def forward(self, x, condition, tables, mask):
+    def forward(self, x, condition, tables, mask, cache):
         shift1, scale1, gate1, shift2, scale2, gate2 = self.ada(condition)[
             :, None
         ].chunk(6, -1)
@@ -148,10 +104,13 @@ class Block(nn.Module):
             .unflatten(-1, (3, self.heads, -1))
             .permute(2, 0, 3, 1, 4)
         )
+        q, k = rope(q, tables), rope(k, tables)
+        if cache is not None:
+            if "k" in cache:
+                k, v = torch.cat([cache["k"], k], 2), torch.cat([cache["v"], v], 2)
+            cache["k"], cache["v"] = k, v
         x = x + gate1 * self.proj(
-            F.scaled_dot_product_attention(
-                rope(q, tables), rope(k, tables), v, attn_mask=mask
-            )
+            F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
             .transpose(1, 2)
             .flatten(2)
         )
@@ -164,14 +123,15 @@ class VoiceConverter(nn.Module):
     def __init__(self, config, speakers):
         super().__init__()
         self.config, self.null = config, speakers
-        for name, dim, value in (
-            ("mel_mean", config.n_mels, 0.0),
-            ("mel_std", config.n_mels, 1.0),
-            ("wavlm_mean", config.wavlm_dim, 0.0),
-            ("wavlm_std", config.wavlm_dim, 1.0),
+        for name, value in (
+            ("source_mean", 0.0),
+            ("source_std", 1.0),
+            ("target_mean", 0.0),
+            ("target_std", 1.0),
+            ("silence", 0.0),
         ):
-            self.register_buffer(name, torch.full((dim,), value))
-        self.inp = nn.Linear(config.n_mels + config.wavlm_dim, config.d_model)
+            self.register_buffer(name, torch.full((config.latent_dim,), value))
+        self.inp = nn.Linear(2 * config.latent_dim, config.d_model)
         self.speakers = nn.Embedding(speakers + 1, config.speaker_dim)
         self.cond = nn.Sequential(
             nn.Linear(config.speaker_dim, config.d_model),
@@ -188,54 +148,194 @@ class VoiceConverter(nn.Module):
             config.d_model, elementwise_affine=False, eps=1e-6
         )
         self.final_ada = nn.Linear(config.d_model, 2 * config.d_model)
-        self.out = nn.Linear(config.d_model, config.n_mels)
+        self.out = nn.Linear(config.d_model, config.latent_dim)
         nn.init.zeros_(self.final_ada.weight)
         nn.init.zeros_(self.final_ada.bias)
 
-    def normalize(self, mel):
-        return (mel - self.mel_mean) / self.mel_std
+    def normalize(self, latents):
+        return (latents - self.target_mean) / self.target_std
 
-    def denormalize(self, mel):
-        return mel * self.mel_std + self.mel_mean
+    def denormalize(self, latents):
+        return latents * self.target_std + self.target_mean
 
-    def forward(self, mel, wavlm, speaker, mask=None):
+    def run(self, source, feedback, speaker, positions, mask, caches):
         x = self.inp(
             torch.cat(
-                [self.normalize(mel), (wavlm - self.wavlm_mean) / self.wavlm_std], -1
+                [
+                    (source - self.source_mean) / self.source_std,
+                    self.normalize(feedback),
+                ],
+                -1,
             )
         )
         condition = F.silu(self.cond(self.speakers(speaker)))
-        tables = rope_tables(
-            x.shape[1], self.config.d_model // self.config.heads, x.device
-        )
-        attention = None if mask is None else mask[:, None, None, :]
-        for block in self.blocks:
-            x = block(x, condition, tables, attention)
+        tables = rope_tables(positions, self.config.d_model // self.config.heads)
+        for block, cache in zip(self.blocks, caches or [None] * len(self.blocks)):
+            x = block(x, condition, tables, mask, cache)
         shift, scale = self.final_ada(condition)[:, None].chunk(2, -1)
         return self.out(self.final_norm(x) * (1 + scale) + shift)
 
+    def forward(self, source, feedback, speaker, valid=None):
+        positions = torch.arange(source.shape[1], device=source.device)
+        index = positions // self.config.chunk
+        mask = (index[None] <= index[:, None])[None, None]
+        if valid is not None:
+            mask = mask & valid[:, None, None, :]
+        return self.run(source, feedback, speaker, positions, mask, None)
+
     @torch.no_grad()
-    def convert(self, mel, wavlm, speaker):
-        length, crop = mel.shape[0], self.config.crop_frames
-        out = torch.zeros(length, self.config.n_mels, device=mel.device)
-        weight = torch.zeros(length, device=mel.device)
-        for start in (
-            [0]
-            if length <= crop
-            else list(range(0, length - crop, crop - self.config.window_overlap))
-            + [length - crop]
-        ):
-            end = min(length, start + crop)
-            w = window_weights(
-                start, end, length, self.config.window_overlap, mel.device
+    def step(self, source, feedback, speaker, caches, start):
+        prediction = self.run(
+            source,
+            feedback,
+            speaker,
+            torch.arange(start, start + source.shape[1], device=source.device),
+            None,
+            caches,
+        )
+        keep = self.config.crop_frames - self.config.chunk
+        for cache in caches:
+            cache["k"], cache["v"] = cache["k"][:, :, -keep:], cache["v"][:, :, -keep:]
+        return prediction
+
+
+def magnitude(audio, size, window):
+    return (
+        torch.view_as_real(
+            torch.stft(audio, size, size // 4, window=window, return_complex=True)
+        )
+        .pow(2)
+        .sum(-1)
+        .add(1e-9)
+        .sqrt()
+        .transpose(1, 2)
+    )
+
+
+class MelLoss(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.sizes = config.mel_sizes
+        for size in self.sizes:
+            self.register_buffer(
+                f"window_{size}", torch.hann_window(size), persistent=False
             )
-            out[start:end] += (
-                self(
-                    mel[None, start:end],
-                    wavlm[None, start:end],
-                    torch.tensor([speaker], device=mel.device),
-                )[0].float()
-                * w[:, None]
+            self.register_buffer(
+                f"bank_{size}",
+                torchaudio.functional.melscale_fbanks(
+                    size // 2 + 1,
+                    0.0,
+                    config.sample_rate / 2,
+                    size // 8,
+                    config.sample_rate,
+                ),
+                persistent=False,
             )
-            weight[start:end] += w
-        return self.denormalize(out / weight[:, None])
+
+    def spectrum(self, audio, size):
+        return torch.log(
+            magnitude(audio, size, getattr(self, f"window_{size}"))
+            @ getattr(self, f"bank_{size}")
+            + 1e-5
+        )
+
+    def forward(self, prediction, target, lengths):
+        with torch.autocast(prediction.device.type, enabled=False):
+            total = 0
+            for size in self.sizes:
+                a = self.spectrum(prediction.float(), size)
+                b = self.spectrum(target.float(), size)
+                mask = (
+                    torch.arange(a.shape[1], device=a.device)[None] * (size // 4)
+                    < lengths[:, None]
+                )
+                total = total + ((a - b).abs().mean(-1) * mask).sum() / mask.sum()
+            return total / len(self.sizes)
+
+
+class PeriodDiscriminator(nn.Module):
+    def __init__(self, period):
+        super().__init__()
+        self.period = period
+        channels = (1, 32, 128, 512, 512, 512)
+        self.layers = nn.ModuleList(
+            [
+                nn.utils.parametrizations.weight_norm(
+                    nn.Conv2d(a, b, (5, 1), (3, 1) if i < 4 else 1, padding=(2, 0))
+                )
+                for i, (a, b) in enumerate(zip(channels, channels[1:]))
+            ]
+        )
+        self.out = nn.utils.parametrizations.weight_norm(
+            nn.Conv2d(channels[-1], 1, (3, 1), padding=(1, 0))
+        )
+
+    def forward(self, audio):
+        x = F.pad(audio[:, None], (0, -audio.shape[-1] % self.period), mode="reflect")
+        x, features = x.unflatten(-1, (-1, self.period)), []
+        for layer in self.layers:
+            x = F.leaky_relu(layer(x), 0.1)
+            features.append(x)
+        x = self.out(x)
+        return x.flatten(1), features + [x]
+
+
+class ResolutionDiscriminator(nn.Module):
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+        self.register_buffer("window", torch.hann_window(size), persistent=False)
+        self.layers = nn.ModuleList(
+            [
+                nn.utils.parametrizations.weight_norm(conv)
+                for conv in [nn.Conv2d(1, 32, (3, 9), padding=(1, 4))]
+                + [nn.Conv2d(32, 32, (3, 9), (1, 2), padding=(1, 4)) for _ in range(3)]
+                + [nn.Conv2d(32, 32, (3, 3), padding=(1, 1))]
+            ]
+        )
+        self.out = nn.utils.parametrizations.weight_norm(
+            nn.Conv2d(32, 1, (3, 3), padding=(1, 1))
+        )
+
+    def forward(self, audio):
+        with torch.autocast(audio.device.type, enabled=False):
+            x = magnitude(audio.float(), self.size, self.window)[:, None]
+        features = []
+        for layer in self.layers:
+            x = F.leaky_relu(layer(x), 0.1)
+            features.append(x)
+        x = self.out(x)
+        return x.flatten(1), features + [x]
+
+
+class AudioDiscriminator(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.discriminators = nn.ModuleList(
+            [PeriodDiscriminator(period) for period in config.disc_periods]
+            + [ResolutionDiscriminator(size) for size in config.disc_sizes]
+        )
+
+    def forward(self, audio):
+        return [discriminator(audio) for discriminator in self.discriminators]
+
+
+class Stream:
+    def __init__(self, codec, model, speaker):
+        self.codec, self.model, self.position = codec, model, 0
+        self.speaker = torch.tensor([speaker], device=model.silence.device)
+        self.encoder, self.decoder = {}, {}
+        self.caches = [{} for _ in model.blocks]
+        self.emitted = model.silence.expand(1, model.config.chunk, -1)
+        self.start = codec.decode(self.emitted, self.decoder)[0]
+
+    @torch.no_grad()
+    def __call__(self, audio):
+        source = self.codec.encode(audio[None], self.encoder)
+        self.emitted = self.model.denormalize(
+            self.model.step(
+                source, self.emitted, self.speaker, self.caches, self.position
+            ).float()
+        )
+        self.position += source.shape[1]
+        return self.codec.decode(self.emitted, self.decoder)[0]

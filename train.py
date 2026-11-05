@@ -3,7 +3,7 @@ import torch.multiprocessing as mp
 
 from config import Config
 from dataset import build
-from trainer import Trainer
+from training import Trainer
 
 
 def run(rank, world, config):

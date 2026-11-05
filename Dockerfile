@@ -6,11 +6,11 @@ ENV COQUI_TOS_AGREED=1 \
 WORKDIR /app/
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential \
+    && apt-get install -y --no-install-recommends build-essential ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir --break-system-packages \
-    coqui-tts vocos torchaudio pyworld transformers safetensors pyarrow \
+    "coqui-tts[codec]" torchaudio pyworld transformers safetensors pyarrow \
     huggingface_hub soundfile scipy tqdm matplotlib
 
 COPY . .

@@ -327,6 +327,32 @@ def dsp_source(audio, rate, seed):
     ).astype(np.float32)
 
 
+def pitch(audio, rate):
+    x = audio.astype(np.float64)
+    f0, t = pyworld.dio(x, rate, frame_period=5.0)
+    return pyworld.stonemask(x, f0, t, rate), t
+
+
+def follow_pitch(audio, reference, rate):
+    x = audio.astype(np.float64)
+    f0, t = pitch(x, rate)
+    contour = pitch(reference, rate)[0][: len(f0)]
+    if not (f0 > 0).any() or not (contour > 0).any():
+        return audio
+    y = pyworld.synthesize(
+        np.ascontiguousarray(
+            contour * np.median(f0[f0 > 0]) / np.median(contour[contour > 0])
+        ),
+        pyworld.cheaptrick(x, f0, t, rate),
+        pyworld.d4c(x, f0, t, rate),
+        rate,
+        5.0,
+    )
+    return (fit(y, len(audio)) * np.abs(audio).max() / (np.abs(y).max() + 1e-8)).astype(
+        np.float32
+    )
+
+
 class Teachers:
     def __init__(self, config, device):
         os.environ["COQUI_TOS_AGREED"] = "1"
@@ -448,7 +474,7 @@ def pair_worker(rank, config, todo, world, lock):
             ]
             for _ in rows
         ]
-        dsp = {
+        jobs = {
             (i, k): pool.apply_async(
                 dsp_source, (audio[i], config.sample_rate, rng.randrange(2**31))
             )
@@ -456,20 +482,25 @@ def pair_worker(rank, config, todo, world, lock):
             for k, kind in enumerate(row_kinds)
             if kind == "dsp"
         }
-        sources = [[None] * config.sources_per_clip for _ in rows]
         for i, row_kinds in enumerate(kinds):
             for k, kind in enumerate(row_kinds):
                 if kind == "dsp":
                     continue
                 try:
-                    sources[i][k] = teachers.convert(kind, audio[i], rng)
+                    converted = teachers.convert(kind, audio[i], rng)
                 except Exception:
                     failures[kind] += 1
                     kinds[i][k] = "dsp"
-                    sources[i][k] = dsp_source(
-                        audio[i], config.sample_rate, rng.randrange(2**31)
+                    jobs[(i, k)] = pool.apply_async(
+                        dsp_source,
+                        (audio[i], config.sample_rate, rng.randrange(2**31)),
                     )
-        for (i, k), result in dsp.items():
+                    continue
+                jobs[(i, k)] = pool.apply_async(
+                    follow_pitch, (converted, audio[i], config.sample_rate)
+                )
+        sources = [[None] * config.sources_per_clip for _ in rows]
+        for (i, k), result in jobs.items():
             sources[i][k] = result.get()
         temporary = config.data_dir / "pairs" / f"{name}.parquet.tmp"
         pq.write_table(
@@ -512,10 +543,82 @@ def export_pairs(config):
         )
 
 
+def envelope(audio, rate):
+    hop = rate // 1000
+    frames = np.lib.stride_tricks.sliding_window_view(audio, hop * 10)[::hop]
+    return np.log(np.sqrt((frames**2).mean(1)) + 1e-5)
+
+
+def lag_ms(target, source, rate, limit=50):
+    a, b = envelope(target, rate), envelope(source, rate)
+    n = min(len(a), len(b))
+    a, b = a[:n] - a[:n].mean(), b[:n] - b[:n].mean()
+    return (
+        int(
+            np.argmax(
+                [
+                    np.mean(
+                        a[max(0, -k) : n - max(0, k)] * b[max(0, k) : n - max(0, -k)]
+                    )
+                    for k in range(-limit, limit + 1)
+                ]
+            )
+        )
+        - limit
+    )
+
+
+def pitch_correlation(target, source, rate):
+    a, b = pitch(target, rate)[0], pitch(source, rate)[0]
+    n = min(len(a), len(b))
+    voiced = (a[:n] > 0) & (b[:n] > 0)
+    if voiced.sum() < 20:
+        return float("nan")
+    return float(np.corrcoef(np.log(a[:n][voiced]), np.log(b[:n][voiced]))[0, 1])
+
+
+def audit(config):
+    path = config.data_dir / "audit.json"
+    if path.exists():
+        return
+    rows = []
+    for file in sorted((config.data_dir / "pairs").glob("*.parquet")):
+        rows += pq.read_table(file, columns=["target", "sources", "kinds"]).to_pylist()
+        if len(rows) >= config.audit_clips:
+            break
+    stats = collections.defaultdict(lambda: collections.defaultdict(list))
+    for row in tqdm(rows[: config.audit_clips], desc="auditing pairs"):
+        target = decode(row["target"])
+        for kind, source in zip(row["kinds"], row["sources"]):
+            source = decode(source)
+            stats[kind]["lag_ms"].append(lag_ms(target, source, config.sample_rate))
+            stats[kind]["pitch_correlation"].append(
+                pitch_correlation(target, source, config.sample_rate)
+            )
+    summary = {
+        kind: dict(
+            count=len(values["lag_ms"]),
+            **{
+                name: dict(
+                    zip(
+                        ("p10", "median", "p90"),
+                        np.nanpercentile(values[name], [10, 50, 90]).round(3).tolist(),
+                    )
+                )
+                for name in ("lag_ms", "pitch_correlation")
+            },
+        )
+        for kind, values in sorted(stats.items())
+    }
+    tqdm.write(json.dumps(summary, indent=2))
+    path.write_text(json.dumps(summary, indent=2))
+
+
 def build(config):
     config.data_dir.mkdir(parents=True, exist_ok=True)
     export_targets(config)
     export_pairs(config)
+    audit(config)
 
 
 def load_samples(config):
@@ -530,8 +633,7 @@ class PairStream:
         files = sorted((config.data_dir / "pairs").glob(f"{split}-*.parquet"))
         self.config, self.files = config, files[rank::world] or files
         self.seed = config.seed * 1000 + rank
-        self.crop = (config.crop_frames - 1) * config.hop
-        self.crop16 = math.ceil(self.crop * config.wavlm_rate / config.sample_rate)
+        self.crop = config.crop_frames * config.hop
 
     def sample(self, row, rng):
         target = decode(row["target"])
@@ -540,13 +642,10 @@ class PairStream:
         source = decode(
             row["sources"][rng.randrange(len(row["sources"])) if rng else 0]
         )[start : start + self.crop]
-        source16 = resample(source, self.config.sample_rate, self.config.wavlm_rate)
         return dict(
             target=fit(target, self.crop),
             source=fit(source, self.crop),
-            source16=fit(source16, self.crop16),
             samples=len(target),
-            samples16=len(source16),
             speaker=row["speaker_index"],
         )
 

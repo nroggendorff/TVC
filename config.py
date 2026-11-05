@@ -31,18 +31,16 @@ class Config:
         "voice_conversion_models/multilingual/multi-dataset/knnvc",
     )
 
-    sample_rate: int = 24000
-    wavlm_rate: int = 16000
-    hop: int = 256
-    n_fft: int = 1024
-    n_mels: int = 100
-    wavlm: str = "microsoft/wavlm-large"
-    wavlm_layer: int = 6
-    wavlm_dim: int = 1024
-    vocoder: str = "charactr/vocos-mel-24khz"
+    audit_clips: int = 64
 
-    crop_frames: int = 375
-    window_overlap: int = 94
+    sample_rate: int = 24000
+    codec: str = "facebook/encodec_24khz"
+    hop: int = 320
+    latent_dim: int = 128
+    chunk: int = 3
+    codec_batch: int = 16
+
+    crop_frames: int = 300
     d_model: int = 512
     layers: int = 12
     heads: int = 8
@@ -58,6 +56,18 @@ class Config:
     grad_clip: float = 1.0
     ema_decay: float = 0.999
     speaker_dropout: float = 0.1
+    mel_weight: float = 1.0
+    mel_sizes: tuple[int, ...] = (512, 1024, 2048)
+    decoded_clips: int = 8
+    decoder_warmup_frames: int = 15
+    adversarial_weight: float = 0.05
+    feature_weight: float = 0.1
+    adversarial_start: int = 2000
+    disc_periods: tuple[int, ...] = (2, 3, 5, 7, 11)
+    disc_sizes: tuple[int, ...] = (512, 1024, 2048)
+    disc_samples: int = 16384
+    disc_lr: float = 2e-4
+    disc_betas: tuple[float, float] = (0.8, 0.99)
     statistics_batches: int = 50
     eval_every: int = 2000
     val_batches: int = 16

@@ -56,11 +56,12 @@ class Config:
     grad_clip: float = 1.0
     ema_decay: float = 0.999
     speaker_dropout: float = 0.1
+    feedback_passes: int = 1
     mel_weight: float = 1.0
     mel_sizes: tuple[int, ...] = (512, 1024, 2048)
     decoded_clips: int = 8
     decoder_warmup_frames: int = 15
-    adversarial_weight: float = 0.05
+    adversarial_weight: float = 0.1
     feature_weight: float = 0.1
     adversarial_start: int = 2000
     disc_periods: tuple[int, ...] = (2, 3, 5, 7, 11)

@@ -157,20 +157,21 @@ class Trainer:
     def passes(self, model, source, target, speaker, valid):
         c = self.config.chunk
         module = model.module if isinstance(model, DistributedDataParallel) else model
-        first = model(source, target, speaker, valid)
-        second = model(
-            source,
-            torch.cat(
+
+        def emitted(prediction):
+            return torch.cat(
                 [
                     module.silence.expand(source.shape[0], c, -1),
-                    module.denormalize(first[:, :-c].detach().float()),
+                    module.denormalize(prediction[:, :-c].detach().float()),
                 ],
                 1,
-            ),
-            speaker,
-            valid,
-        )
-        return first, second
+            )
+
+        first = feedback = model(source, target, speaker, valid)
+        with torch.no_grad():
+            for _ in range(self.config.feedback_passes):
+                feedback = model(source, emitted(feedback), speaker, valid)
+        return first, model(source, emitted(feedback), speaker, valid)
 
     @torch.no_grad()
     def rollout(self, model, source, speaker):
@@ -381,6 +382,8 @@ class Trainer:
         tqdm.write(json.dumps(self.history[-1]))
         self.plot()
         self.save()
+        if self.history[-1]["val_mel"] <= min(h["val_mel"] for h in self.history):
+            self.export("best.safetensors")
 
     @torch.no_grad()
     def write_samples(self, model):
@@ -454,15 +457,16 @@ class Trainer:
         )
         os.replace(temporary, self.checkpoint)
 
-    def export(self):
+    def export(self, name="model.safetensors"):
         save_file(
             {
                 k: v.detach().contiguous().cpu()
                 for k, v in self.ema.module.state_dict().items()
             },
-            self.config.output_dir / "model.safetensors",
+            self.config.output_dir / name,
             metadata=dict(
                 config=json.dumps(dataclasses.asdict(self.config), default=str),
                 speakers=json.dumps(self.speakers),
+                step=str(self.step),
             ),
         )

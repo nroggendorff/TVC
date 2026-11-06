@@ -13,6 +13,8 @@ RUN pip install --no-cache-dir --break-system-packages \
     "coqui-tts[codec]" torchaudio pyworld transformers safetensors pyarrow \
     huggingface_hub soundfile scipy tqdm matplotlib
 
+ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 COPY . .
 
 CMD ["python", "train.py"]

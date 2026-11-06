@@ -104,12 +104,12 @@ def bounded_map(fn, items, workers):
 
 
 def read_group(key, columns):
-    with FS.open(key[0]) as f:
+    with FS.open(key[0], cache_type="none") as f:
         return pq.ParquetFile(f).read_row_group(key[1], columns=columns).to_pydict()
 
 
 def row_groups(path):
-    with FS.open(path) as f:
+    with FS.open(path, cache_type="none") as f:
         return [(path, g) for g in range(pq.ParquetFile(f).num_row_groups)]
 
 

@@ -18,7 +18,7 @@ from torch.nn.parallel import DistributedDataParallel
 from tqdm.auto import tqdm
 
 from dataset import PairStream, load_samples
-from model import AudioDiscriminator, Codec, MelLoss, Stream, VoiceConverter
+from model import AudioDiscriminator, Codec, MelLoss, Pitch, Stream, VoiceConverter
 
 
 def masked(values, mask):
@@ -48,13 +48,24 @@ class Trainer:
         self.speakers = json.loads((config.data_dir / "speakers.json").read_text())
         self.codec = Codec(config).to(self.device)
         self.mel = MelLoss(config).to(self.device)
+        self.pitch = Pitch(config)
         self.batches = PairStream(config, "train", rank, world).batches(
             config.batch_size
         )
         model = VoiceConverter(config, len(self.speakers)).to(self.device)
         discriminator = AudioDiscriminator(config).to(self.device)
+        decoder = [] if model.decoder is None else list(model.decoder.parameters())
         self.optimizer = torch.optim.AdamW(
-            model.parameters(),
+            [
+                dict(
+                    params=[
+                        p
+                        for p in model.parameters()
+                        if all(p is not q for q in decoder)
+                    ]
+                )
+            ]
+            + ([dict(params=decoder, weight_decay=0.0)] if decoder else []),
             lr=config.lr,
             betas=config.betas,
             weight_decay=config.weight_decay,
@@ -115,7 +126,7 @@ class Trainer:
             ]
         ).chunk(2)
         return (
-            source,
+            torch.cat([source, self.pitch(batch["source"].to(self.device), {})], -1),
             target,
             torch.arange(source.shape[1], device=self.device)[None]
             < (batch["samples"].to(self.device) // self.config.hop)[:, None],
@@ -130,8 +141,8 @@ class Trainer:
             valid[:, c:],
         )
 
-    def decoded(self, latents):
-        return self.codec.decode(latents, {})[
+    def decoded(self, latents, decoder=None):
+        return self.codec.decode(latents, {}, decoder)[
             :, self.config.decoder_warmup_frames * self.config.hop :
         ]
 
@@ -201,7 +212,10 @@ class Trainer:
         ):
             source, target, valid = self.extract(next(self.batches))
             m = valid[..., None].double()
-            for name, latents in (("source", source), ("target", target)):
+            for name, latents in (
+                ("source", source[..., : self.config.latent_dim]),
+                ("target", target),
+            ):
                 sums[name] = sums[name] + (latents.double() * m).sum((0, 1))
                 sums[f"{name}_sq"] = sums[f"{name}_sq"] + (
                     latents.double() ** 2 * m
@@ -248,16 +262,35 @@ class Trainer:
             * (1 + math.cos(math.pi * step / self.config.steps))
         )
 
-    def update(self, optimizer, parameters, loss):
+    def update(self, optimizer, loss):
         optimizer.zero_grad(set_to_none=True)
         self.scaler.scale(loss).backward()
         self.scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(parameters, self.config.grad_clip)
+        for group in optimizer.param_groups:
+            torch.nn.utils.clip_grad_norm_(group["params"], self.config.grad_clip)
         self.scaler.step(optimizer)
 
+    def periodicity(self, audio, reference, lengths):
+        with torch.autocast(self.device.type, enabled=False):
+            output = self.pitch.curves(audio.float())[0]
+            target = self.pitch.curves(reference.float())[0]
+        voiced = self.pitch(reference, {})[..., 2] > 0
+        ends = torch.arange(1, voiced.shape[1] + 1, device=self.device)
+        return masked(
+            (output - target).abs().mean(-1),
+            voiced & (ends[None] * self.config.hop <= lengths[:, None]),
+        )
+
     def train_step(self, batch, step):
-        for group in self.optimizer.param_groups:
-            group["lr"] = self.learning_rate(step)
+        main, *decoder = self.optimizer.param_groups
+        main["lr"] = self.learning_rate(step)
+        for group in decoder:
+            group["lr"] = (
+                main["lr"]
+                / self.config.lr
+                * self.config.decoder_lr
+                * (step >= self.config.adversarial_start)
+            )
         model, c = self.model.module, self.config.chunk
         source, target, valid = self.extract(batch)
         speaker = batch["speaker"].to(self.device)
@@ -273,13 +306,17 @@ class Trainer:
             own=self.l1(model, second, target, valid),
         )
         audio = self.decoded(
-            model.denormalize(second[: self.config.decoded_clips, :-c].float())
+            model.denormalize(second[: self.config.decoded_clips, :-c].float()),
+            model.decoder,
         )
         reference, lengths = self.reference(batch, audio.shape[0])
         losses["mel"] = self.mel(audio, reference, lengths)
         loss = (
             losses["teacher"] + losses["own"] + self.config.mel_weight * losses["mel"]
         )
+        if self.config.periodicity_weight:
+            losses["periodicity"] = self.periodicity(audio, reference, lengths)
+            loss = loss + self.config.periodicity_weight * losses["periodicity"]
         if self.config.adversarial_weight and step >= self.config.adversarial_start:
             n = audio.shape[0]
             real, fake = self.crop(lengths, self.decoded(target[:n, c:]), audio)
@@ -292,11 +329,7 @@ class Trainer:
                 ((1 - score[:n]) ** 2).mean() + (score[n:] ** 2).mean()
                 for score in scores
             )
-            self.update(
-                self.disc_optimizer,
-                self.discriminator.parameters(),
-                losses["discriminator"],
-            )
+            self.update(self.disc_optimizer, losses["discriminator"])
             module = self.discriminator.module.requires_grad_(False)
             with self.autocast():
                 outputs = module(torch.cat([real, fake]))
@@ -314,7 +347,7 @@ class Trainer:
                 + self.config.adversarial_weight * losses["adversarial"]
                 + self.config.feature_weight * losses["features"]
             )
-        self.update(self.optimizer, self.model.parameters(), loss)
+        self.update(self.optimizer, loss)
         self.scaler.update()
         self.ema.update_parameters(model)
         return {k: v.item() for k, v in losses.items()}
@@ -359,11 +392,13 @@ class Trainer:
             val["own"].append(self.l1(model, second, target, valid).item())
             rollout = self.rollout(model, source, speaker)
             val["rollout"].append(self.l1(model, rollout, target, valid).item())
-            val["mel"].append(
-                self.mel(
-                    self.decoded(model.denormalize(rollout[:, : -self.config.chunk])),
-                    *self.reference(batch),
-                ).item()
+            audio = self.decoded(
+                model.denormalize(rollout[:, : -self.config.chunk]), model.decoder
+            )
+            reference, lengths = self.reference(batch)
+            val["mel"].append(self.mel(audio, reference, lengths).item())
+            val["periodicity"].append(
+                self.periodicity(audio, reference, lengths).item()
             )
         p50, p99 = self.write_samples(model)
         self.history.append(
@@ -395,12 +430,12 @@ class Trainer:
             audio = torch.from_numpy(sample["audio"]).to(self.device)
             audio = F.pad(audio, (0, -len(audio) % size))
             for speaker in range(min(self.config.sample_speakers, len(self.speakers))):
-                stream = Stream(self.codec, model, speaker)
+                with self.autocast():
+                    stream = Stream(self.codec, model, speaker)
                 outputs = [stream.start]
                 for start in range(0, len(audio), size):
                     began = time.perf_counter()
-                    with self.autocast():
-                        outputs.append(stream(audio[start : start + size]))
+                    outputs.append(stream(audio[start : start + size]))
                     if self.cuda:
                         torch.cuda.synchronize(self.device)
                     times.append(time.perf_counter() - began)

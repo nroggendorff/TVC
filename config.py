@@ -37,8 +37,15 @@ class Config:
     codec: str = "facebook/encodec_24khz"
     hop: int = 320
     latent_dim: int = 128
-    chunk: int = 3
+    chunk: int = 1
     codec_batch: int = 16
+    pitch_window: int = 960
+    pitch_range: tuple[float, float] = (60.0, 500.0)
+    pitch_threshold: float = 0.15
+    voicing_threshold: float = 0.35
+    pitch_floor_db: float = -55.0
+    pitch_prior: float = 150.0
+    pitch_prior_frames: float = 20.0
 
     crop_frames: int = 300
     d_model: int = 512
@@ -46,8 +53,11 @@ class Config:
     heads: int = 8
     mlp_ratio: int = 4
     speaker_dim: int = 256
+    feedback_dim: int = 256
+    feedback_dropout: float = 0.5
 
     batch_size: int = 32
+    activation_checkpointing: bool = True
     steps: int = 40000
     warmup: int = 1000
     lr: float = 3e-4
@@ -59,6 +69,9 @@ class Config:
     feedback_passes: int = 1
     mel_weight: float = 1.0
     mel_sizes: tuple[int, ...] = (512, 1024, 2048)
+    periodicity_weight: float = 1.0
+    train_decoder: bool = False
+    decoder_lr: float = 1e-4
     decoded_clips: int = 8
     decoder_warmup_frames: int = 15
     adversarial_weight: float = 0.1

@@ -8,20 +8,106 @@ from torch import nn
 from torch.nn.utils import parametrize
 from torch.utils.checkpoint import checkpoint
 from transformers.models.encodec import modeling_encodec
+from transformers.models.mimi import modeling_mimi
+
+CONVS = (modeling_encodec.EncodecConv1d, modeling_mimi.MimiConv1d)
+TRANSPOSED = (
+    modeling_encodec.EncodecConvTranspose1d,
+    modeling_mimi.MimiConvTranspose1d,
+)
+RESIDUALS = (modeling_encodec.EncodecResnetBlock, modeling_mimi.MimiResnetBlock)
+CHAINS = (
+    nn.ModuleList,
+    modeling_encodec.EncodecEncoder,
+    modeling_encodec.EncodecDecoder,
+    modeling_mimi.MimiEncoder,
+    modeling_mimi.MimiDecoder,
+    modeling_mimi.MimiEncoderModel,
+    modeling_mimi.MimiDecoderModel,
+)
+
+
+def rope_tables(positions, dim):
+    angles = positions.double()[:, None] / 10000 ** (
+        torch.arange(0, dim, 2, device=positions.device).double() / dim
+    )
+    angles = torch.cat([angles, angles], -1)
+    return angles.cos().float(), angles.sin().float()
+
+
+def rope(x, tables):
+    half = x.shape[-1] // 2
+    return x * tables[0].to(x.dtype) + torch.cat(
+        [-x[..., half:], x[..., :half]], -1
+    ) * tables[1].to(x.dtype)
 
 
 class Codec(nn.Module):
     def __init__(self, config):
         super().__init__()
-        codec = transformers.EncodecModel.from_pretrained(config.codec)
+        codec = transformers.AutoModel.from_pretrained(config.codec)
         self.encoder, self.decoder = codec.encoder, codec.decoder
+        self.bottleneck = nn.ModuleList(
+            [
+                codec.quantizer.semantic_residual_vector_quantizer,
+                codec.quantizer.acoustic_residual_vector_quantizer,
+            ]
+            if isinstance(codec, modeling_mimi.MimiModel)
+            else []
+        )
         for module in list(self.modules()):
             if parametrize.is_parametrized(module, "weight"):
                 parametrize.remove_parametrizations(module, "weight")
         self.train().requires_grad_(False)
 
+    def attend(self, module, x, state):
+        x = x.transpose(1, 2)
+        heads = module.config.num_attention_heads
+        reach = module.config.sliding_window - 1
+        start = state.get(module)
+        if start is None:
+            start = torch.zeros((), dtype=torch.long, device=x.device)
+        positions = start + torch.arange(x.shape[1], device=x.device)
+        tables = rope_tables(positions, x.shape[-1] // heads)
+        mask = slots = None
+        for layer in module.layers:
+            attention = layer.self_attn
+            y = layer.input_layernorm(x)
+            q, k, v = (
+                projection(y).unflatten(-1, (heads, -1)).transpose(1, 2)
+                for projection in (attention.q_proj, attention.k_proj, attention.v_proj)
+            )
+            q, k = rope(q, tables), rope(k, tables)
+            if layer not in state:
+                state[layer] = tuple(
+                    k.new_zeros(*k.shape[:2], reach + k.shape[2], k.shape[3])
+                    for _ in range(2)
+                )
+            keys, values = state[layer]
+            if mask is None:
+                size = keys.shape[2]
+                slots = positions % size
+                held = (
+                    positions[-1]
+                    - (positions[-1] - torch.arange(size, device=x.device)) % size
+                )
+                mask = (
+                    (held >= 0)
+                    & (held <= positions[:, None])
+                    & (held >= positions[:, None] - reach)
+                )
+            keys.index_copy_(2, slots, k)
+            values.index_copy_(2, slots, v)
+            y = F.scaled_dot_product_attention(q, keys, values, attn_mask=mask)
+            x = x + layer.self_attn_layer_scale(
+                attention.o_proj(y.transpose(1, 2).flatten(2))
+            )
+            x = x + layer.mlp_layer_scale(layer.mlp(layer.post_attention_layernorm(x)))
+        state[module] = start + x.shape[1]
+        return x.transpose(1, 2)
+
     def layer(self, module, x, state):
-        if isinstance(module, modeling_encodec.EncodecConv1d):
+        if isinstance(module, CONVS):
             conv = module.conv
             pad = (conv.kernel_size[0] - 1) * conv.dilation[0] + 1 - conv.stride[0]
             if pad:
@@ -39,7 +125,7 @@ class Codec(nn.Module):
                 )
                 state[module] = x[..., x.shape[-1] - pad :]
             return conv(x)
-        if isinstance(module, modeling_encodec.EncodecConvTranspose1d):
+        if isinstance(module, TRANSPOSED):
             length = x.shape[-1] * module.conv.stride[0]
             y = module.conv(x)
             if module in state:
@@ -47,33 +133,43 @@ class Codec(nn.Module):
                 y = torch.cat(
                     [y[..., : tail.shape[-1]] + tail, y[..., tail.shape[-1] :]], -1
                 )
-            state[module] = y[..., length:] - module.conv.bias[:, None]
+            tail = y[..., length:]
+            state[module] = (
+                tail if module.conv.bias is None else tail - module.conv.bias[:, None]
+            )
             return y[..., :length]
         if isinstance(module, modeling_encodec.EncodecLSTM):
             x = x.permute(2, 0, 1)
             y, state[module] = module.lstm(x, state.get(module))
             return (y + x).permute(1, 2, 0)
-        if isinstance(module, modeling_encodec.EncodecResnetBlock):
+        if isinstance(module, RESIDUALS):
             y = x
             for inner in module.block:
                 y = self.layer(inner, y, state)
             return self.layer(module.shortcut, x, state) + y
+        if isinstance(module, modeling_mimi.MimiTransformerModel):
+            return self.attend(module, x, state)
+        if isinstance(module, CHAINS):
+            for inner in module.children():
+                x = self.layer(inner, x, state)
+            if isinstance(module, modeling_mimi.MimiEncoderModel):
+                x = sum(
+                    part.output_proj(part.input_proj(x)) for part in self.bottleneck
+                )
+            return x
         return module(x)
 
-    def run(self, layers, x, state):
+    def run(self, module, x, state):
         with torch.autocast(x.device.type, enabled=False):
-            x = x.float()
-            for module in layers:
-                x = self.layer(module, x, state)
-            return x
+            return self.layer(module, x.float(), state)
 
     @torch.no_grad()
     def encode(self, audio, state):
-        return self.run(self.encoder.layers, audio[:, None], state).transpose(1, 2)
+        return self.run(self.encoder, audio[:, None], state).transpose(1, 2)
 
     def decode(self, latents, state, decoder=None):
         return self.run(
-            (self.decoder if decoder is None else decoder).layers,
+            self.decoder if decoder is None else decoder,
             latents.transpose(1, 2),
             state,
         )[:, 0]
@@ -90,13 +186,27 @@ class Pitch(nn.Module):
         self.span = config.pitch_window - self.longest
         self.size = 1 << (config.pitch_window + self.span - 1).bit_length()
 
+    @staticmethod
+    def width(config):
+        return Pitch.features * (config.hop // config.pitch_hop)
+
+    @staticmethod
+    def frames(features):
+        return features.unflatten(-1, (-1, Pitch.features)).flatten(1, 2)
+
+    @staticmethod
+    def behind(config):
+        return max(
+            0, (config.delay - config.chunk) * (config.hop // config.pitch_hop) - 1
+        )
+
     def curves(self, audio, tail=None):
-        keep = self.config.pitch_window - self.config.hop
+        keep = self.config.pitch_window - self.config.pitch_hop
         x = torch.cat(
             [audio.new_zeros(audio.shape[0], keep) if tail is None else tail, audio],
             -1,
         )
-        frames = x.unfold(-1, self.config.pitch_window, self.config.hop)
+        frames = x.unfold(-1, self.config.pitch_window, self.config.pitch_hop)
         cross = torch.fft.irfft(
             torch.fft.rfft(frames[..., : self.span], self.size).conj()
             * torch.fft.rfft(frames, self.size),
@@ -116,7 +226,7 @@ class Pitch(nn.Module):
         return normalized[..., self.shortest - 2 :], energy[..., 0], x[:, -keep:]
 
     @torch.no_grad()
-    def forward(self, audio, state):
+    def track(self, audio, state):
         config = self.config
         with torch.autocast(audio.device.type, enabled=False):
             audio = audio.float()
@@ -147,24 +257,37 @@ class Pitch(nn.Module):
             mean = (
                 total + config.pitch_prior_frames * math.log2(config.pitch_prior)
             ) / (count + config.pitch_prior_frames)
-            return torch.stack(
-                [(octave - mean) * voiced, (1 - y1).clamp(0, 1) * loud, voiced], -1
-            )
+            return octave, (1 - y1).clamp(0, 1) * loud, voiced, mean
+
+    def forward(self, audio, state):
+        octave, periodicity, voiced, mean = self.track(audio, state)
+        return (
+            torch.stack([(octave - mean) * voiced, periodicity, voiced], -1)
+            .unflatten(1, (-1, self.config.hop // self.config.pitch_hop))
+            .flatten(2)
+        )
 
 
-def rope_tables(positions, dim):
-    angles = positions.double()[:, None] / 10000 ** (
-        torch.arange(0, dim, 2, device=positions.device).double() / dim
+def settle(frames, history):
+    joined = torch.cat([history, frames], 1)
+    return joined[:, : frames.shape[1]], joined[:, frames.shape[1] :]
+
+
+def free_phase(start, octave, config):
+    steps = 2 ** octave.double() * config.pitch_hop / config.sample_rate
+    total = start.double()[:, None] + steps.cumsum(-1)
+    return ((total - steps) % 1).float(), (total[:, -1] % 1).float()
+
+
+def oscillate(phase, octave, level, config):
+    n = torch.arange(config.pitch_hop, device=phase.device) / config.pitch_hop
+    cycles = phase[..., None] + 2 ** octave[..., None] * n * (
+        config.pitch_hop / config.sample_rate
     )
-    angles = torch.cat([angles, angles], -1)
-    return angles.cos().float(), angles.sin().float()
-
-
-def rope(x, tables):
-    half = x.shape[-1] // 2
-    return x * tables[0].to(x.dtype) + torch.cat(
-        [-x[..., half:], x[..., :half]], -1
-    ) * tables[1].to(x.dtype)
+    ramp = level[:, :-1, None] + (level[:, 1:] - level[:, :-1])[..., None] * n
+    harmonics = torch.arange(1, config.clock_harmonics + 1, device=phase.device)
+    wave = torch.cos(2 * math.pi * cycles[..., None] * harmonics).sum(-1)
+    return (config.clock_level * ramp * wave).flatten(1)
 
 
 class Block(nn.Module):
@@ -209,6 +332,60 @@ class Block(nn.Module):
         )
 
 
+def trace(before, ends, config):
+    stack = config.hop // config.pitch_hop
+    ramp = torch.arange(1, stack + 1, device=ends.device) / stack
+    return (before[..., None] + (ends - before)[..., None] * ramp).flatten(1)
+
+
+class Contour(nn.Module):
+    def __init__(self, config, speakers):
+        super().__init__()
+        self.config = config
+        self.bins = round(2 * config.contour_reach / config.contour_step) + 1
+        self.stack = config.hop // config.pitch_hop
+        self.inp = nn.Linear(
+            config.latent_dim + Pitch.width(config) + 13, config.contour_dim
+        )
+        self.speakers = nn.Embedding(speakers + 1, config.contour_dim)
+        self.manner = nn.Embedding(2, config.contour_dim)
+        self.blocks = nn.ModuleList(
+            [
+                Block(config.contour_dim, config.contour_heads, config.mlp_ratio)
+                for _ in range(config.contour_layers)
+            ]
+        )
+        self.norm = nn.LayerNorm(config.contour_dim)
+        self.out = nn.Linear(config.contour_dim, self.bins + self.stack)
+
+    def forward(self, cues, before, speaker, free, positions, mask, caches, slots=None):
+        scaled = 12 * before[..., None] / self.config.contour_reach
+        waves = scaled * math.pi * 2 ** torch.arange(6, device=cues.device)
+        x = self.inp(torch.cat([cues, scaled, waves.sin(), waves.cos()], -1))
+        condition = self.speakers(speaker) + self.manner(free)
+        tables = rope_tables(
+            positions, self.config.contour_dim // self.config.contour_heads
+        )
+        for block, cache in zip(self.blocks, caches or [None] * len(self.blocks)):
+            x = block(x, condition, tables, mask, cache, slots)
+        return self.out(self.norm(x)).split([self.bins, self.stack], -1)
+
+    def choose(self, logits, noise, temperature):
+        logits = logits.float()
+        index = torch.arange(self.bins, device=logits.device)
+        picked = (
+            torch.searchsorted(
+                (logits / temperature).softmax(-1).cumsum(-1),
+                0.05 + 0.9 * noise[:, None],
+            ).clamp(max=self.bins - 1)
+            if temperature > 0
+            else logits.argmax(-1, keepdim=True)
+        )
+        near = (index - picked).abs() <= 2
+        centres = (index * self.config.contour_step - self.config.contour_reach) / 12
+        return (logits.masked_fill(~near, -torch.inf).softmax(-1) * centres).sum(-1)
+
+
 class VoiceConverter(nn.Module):
     def __init__(self, config, speakers):
         super().__init__()
@@ -221,6 +398,10 @@ class VoiceConverter(nn.Module):
             ("silence", 0.0),
         ):
             self.register_buffer(name, torch.full((config.latent_dim,), value))
+        if config.clock:
+            self.register_buffer("clock_mean", torch.zeros(config.latent_dim))
+            self.register_buffer("clock_std", torch.ones(config.latent_dim))
+            self.register_buffer("pitch_mean", torch.zeros(speakers + 1))
         self.prenet = nn.ModuleList(
             [
                 nn.Linear(config.latent_dim, config.feedback_dim),
@@ -228,7 +409,10 @@ class VoiceConverter(nn.Module):
             ]
         )
         self.inp = nn.Linear(
-            config.latent_dim + Pitch.features + config.feedback_dim, config.d_model
+            config.latent_dim * (1 + config.clock)
+            + Pitch.width(config)
+            + config.feedback_dim,
+            config.d_model,
         )
         self.speakers = nn.Embedding(speakers + 1, config.speaker_dim)
         self.cond = nn.Sequential(
@@ -250,10 +434,12 @@ class VoiceConverter(nn.Module):
         nn.init.zeros_(self.final_ada.weight)
         nn.init.zeros_(self.final_ada.bias)
         self.decoder = (
-            transformers.EncodecModel.from_pretrained(config.codec).decoder.train()
+            transformers.AutoModel.from_pretrained(config.codec).decoder.train()
             if config.train_decoder
             else None
         )
+        self.contour = Contour(config, speakers) if config.contour else None
+        self.manner = nn.Embedding(2, config.speaker_dim) if config.renditions else None
 
     def normalize(self, latents):
         return (latents - self.target_mean) / self.target_std
@@ -271,19 +457,33 @@ class VoiceConverter(nn.Module):
             )
         return x
 
-    def run(self, source, feedback, speaker, positions, mask, caches, slots=None):
-        latents, pitch = source.split([self.config.latent_dim, Pitch.features], -1)
+    def liberty(self, speaker, free):
+        return torch.zeros_like(speaker) if free is None else free
+
+    def voice(self, speaker, free):
+        voice = self.speakers(speaker)
+        if self.manner is None:
+            return voice
+        return voice + self.manner(self.liberty(speaker, free))
+
+    def run(self, source, feedback, speaker, free, positions, mask, caches, slots=None):
+        latents, pitch, *clock = source.split(
+            [self.config.latent_dim, Pitch.width(self.config)]
+            + [self.config.latent_dim] * self.config.clock,
+            -1,
+        )
         x = self.inp(
             torch.cat(
                 [
                     (latents - self.source_mean) / self.source_std,
                     pitch,
                     self.bottleneck(feedback),
-                ],
+                ]
+                + [(c - self.clock_mean) / self.clock_std for c in clock],
                 -1,
             )
         )
-        condition = F.silu(self.cond(self.speakers(speaker)))
+        condition = F.silu(self.cond(self.voice(speaker, free)))
         tables = rope_tables(positions, self.config.d_model // self.config.heads)
         for block, cache in zip(self.blocks, caches or [None] * len(self.blocks)):
             x = (
@@ -296,26 +496,56 @@ class VoiceConverter(nn.Module):
         shift, scale = self.final_ada(condition)[:, None].chunk(2, -1)
         return self.out(self.final_norm(x) * (1 + scale) + shift)
 
-    def forward(self, source, feedback, speaker, valid=None):
+    def sequence(self, source, valid):
         positions = torch.arange(source.shape[1], device=source.device)
         index = positions // self.config.chunk
         mask = (index[None] <= index[:, None])[None, None]
         if valid is not None:
             mask = mask & valid[:, None, None, :]
-        return self.run(source, feedback, speaker, positions, mask, None)
+        return positions, mask, None
 
-    @torch.no_grad()
-    def step(self, source, feedback, speaker, caches, start):
+    def window(self, source, caches, start):
         positions = start + torch.arange(source.shape[1], device=source.device)
         window = torch.arange(self.config.crop_frames, device=source.device)
-        return self.run(
-            source,
-            feedback,
-            speaker,
+        return (
             positions,
             (window <= positions[-1])[None, None, None],
             caches,
             positions % self.config.crop_frames,
+        )
+
+    def forward(self, source, feedback, speaker, valid=None, free=None):
+        return self.run(source, feedback, speaker, free, *self.sequence(source, valid))
+
+    @torch.no_grad()
+    def step(self, source, feedback, speaker, caches, start, free=None):
+        return self.run(
+            source, feedback, speaker, free, *self.window(source, caches, start)
+        )
+
+    def cues(self, source):
+        latents, pitch = source[
+            ..., : self.config.latent_dim + Pitch.width(self.config)
+        ].split([self.config.latent_dim, Pitch.width(self.config)], -1)
+        return torch.cat([(latents - self.source_mean) / self.source_std, pitch], -1)
+
+    def intone(self, source, before, speaker, valid=None, free=None):
+        return self.contour(
+            self.cues(source),
+            before,
+            speaker,
+            self.liberty(speaker, free),
+            *self.sequence(source, valid),
+        )
+
+    @torch.no_grad()
+    def intone_step(self, source, before, speaker, caches, start, free=None):
+        return self.contour(
+            self.cues(source),
+            before,
+            speaker,
+            self.liberty(speaker, free),
+            *self.window(source, caches, start),
         )
 
 
@@ -452,9 +682,23 @@ def carry(state, update):
 
 
 class Stream:
-    def __init__(self, codec, model, speaker):
+    def __init__(
+        self, codec, model, speaker, intone=True, free=False, temperature=None
+    ):
         self.codec, self.model, self.tracker = codec, model, Pitch(model.config)
         device = model.silence.device
+        self.free = torch.tensor([int(free)], device=device)
+        self.contours = [
+            {} for _ in (model.contour.blocks if intone and model.contour else ())
+        ]
+        self.temperature = (
+            model.config.contour_temperature if temperature is None else temperature
+        )
+        self.ending = torch.zeros(1, device=device)
+        self.noise = torch.zeros(1, device=device)
+        self.history = torch.zeros(
+            1, Pitch.behind(model.config), Pitch.features, device=device
+        )
         self.precision = dict(
             device_type=device.type,
             dtype=torch.get_autocast_dtype(device.type),
@@ -467,7 +711,9 @@ class Stream:
             1, model.config.chunk * model.config.hop, device=device
         )
         self.emitted = model.silence.expand(1, model.config.chunk, -1).clone()
-        self.encoder, self.decoder, self.pitch = {}, {}, {}
+        self.encoder, self.decoder, self.pitch, self.clock = {}, {}, {}, {}
+        self.phase = torch.zeros(1, device=device)
+        self.level = torch.zeros(1, 1, device=device)
         self.caches = [{} for _ in model.blocks]
         self.graph = None
         if device.type == "cuda":
@@ -480,11 +726,22 @@ class Stream:
             self.graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.graph, capture_error_mode="thread_local"):
                 self.output = self.advance()
-            for state in (self.encoder, self.decoder, self.pitch, *self.caches):
+            for state in (
+                self.encoder,
+                self.decoder,
+                self.pitch,
+                self.clock,
+                *self.caches,
+                *self.contours,
+            ):
                 for value in state.values():
                     for tensor in value if isinstance(value, tuple) else (value,):
                         tensor.zero_()
             self.position.zero_()
+            self.phase.zero_()
+            self.level.zero_()
+            self.ending.zero_()
+            self.history.zero_()
             self.emitted.copy_(model.silence)
         self.start = self.render(self.emitted)
 
@@ -497,30 +754,71 @@ class Stream:
 
     @torch.no_grad()
     def advance(self):
-        encoder, pitch = dict(self.encoder), dict(self.pitch)
+        config = self.model.config
+        encoder, pitch, clock = dict(self.encoder), dict(self.pitch), dict(self.clock)
         with torch.autocast(**self.precision):
-            source = torch.cat(
-                [
-                    self.codec.encode(self.input, encoder),
-                    self.tracker(self.input, pitch),
-                ],
-                -1,
-            )
+            features = self.tracker(self.input, pitch)
+            parts = [self.codec.encode(self.input, encoder), features]
+            if config.clock:
+                if self.contours:
+                    pitches, voicing = self.model.intone_step(
+                        torch.cat(parts, -1),
+                        self.ending[:, None],
+                        self.speaker,
+                        self.contours,
+                        self.position,
+                        self.free,
+                    )
+                    ending = self.model.contour.choose(
+                        pitches[:, -1], self.noise, self.temperature
+                    )
+                    relative = trace(self.ending[:, None], ending[:, None], config)
+                    voiced = (voicing[:, -1] > 0).float()
+                    self.ending.copy_(ending)
+                else:
+                    frames, history = settle(Pitch.frames(features), self.history)
+                    self.history.copy_(history)
+                    relative, voiced = frames[..., 0], frames[..., 2]
+                octave = self.model.pitch_mean[self.speaker][:, None] + relative
+                starts, end = free_phase(self.phase, octave, config)
+                parts.append(
+                    self.codec.encode(
+                        oscillate(
+                            starts, octave, torch.cat([self.level, voiced], 1), config
+                        ),
+                        clock,
+                    )
+                )
+                self.phase.copy_(end)
+                self.level.copy_(voiced[:, -1:])
+            source = torch.cat(parts, -1)
             carry(self.encoder, encoder)
             carry(self.pitch, pitch)
-            self.emitted.copy_(
-                self.model.denormalize(
-                    self.model.step(
-                        source, self.emitted, self.speaker, self.caches, self.position
-                    ).float()
-                )
+            carry(self.clock, clock)
+            output = self.model.denormalize(
+                self.model.step(
+                    source,
+                    self.emitted,
+                    self.speaker,
+                    self.caches,
+                    self.position,
+                    self.free,
+                ).float()
             )
+            if config.delay > config.chunk:
+                output = torch.where(
+                    self.position < config.delay - config.chunk,
+                    self.model.silence,
+                    output,
+                )
+            self.emitted.copy_(output)
         self.position += source.shape[1]
         return self.render(self.emitted)
 
     @torch.no_grad()
     def __call__(self, audio):
         self.input.copy_(audio)
+        self.noise.uniform_()
         if self.graph is None:
             return self.advance()
         self.graph.replay()

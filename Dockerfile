@@ -13,6 +13,10 @@ RUN pip install --no-cache-dir --break-system-packages \
     "coqui-tts[codec]" torchaudio pyworld transformers safetensors pyarrow \
     huggingface_hub soundfile scipy tqdm matplotlib
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends espeak-ng \
+    && rm -rf /var/lib/apt/lists/*
+
 ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 COPY . .

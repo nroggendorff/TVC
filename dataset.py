@@ -1,5 +1,6 @@
 import collections
 import concurrent.futures
+import contextlib
 import io
 import json
 import math
@@ -16,6 +17,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pyworld
+import scipy.ndimage
 import scipy.signal
 import soundfile as sf
 import torch
@@ -46,6 +48,16 @@ PAIR_SCHEMA = pa.schema(
         ("kinds", pa.list_(pa.string())),
     ]
 )
+RENDITION_SCHEMA = pa.schema(
+    [
+        ("uid", pa.string()),
+        ("sources", pa.list_(pa.binary())),
+        ("kinds", pa.list_(pa.string())),
+    ]
+)
+ALIGN_STEP = 0.02
+ALIGN_CENTRE = 0.0125
+WORLD_STEP = 0.005
 
 
 def resample(audio, rate, target):
@@ -543,6 +555,222 @@ def export_pairs(config):
         )
 
 
+def loudness(audio, frame):
+    return 20 * np.log10(
+        np.sqrt(
+            np.mean(audio[: len(audio) // frame * frame].reshape(-1, frame) ** 2, 1)
+        )
+        + 1e-8
+    )
+
+
+def timing(steps, target, rate):
+    frame = round(rate * WORLD_STEP)
+    position = (
+        np.interp(
+            np.arange(len(target) // frame + 1) * WORLD_STEP,
+            np.arange(len(steps)) * ALIGN_STEP + ALIGN_CENTRE,
+            steps * ALIGN_STEP + ALIGN_CENTRE,
+        )
+        / WORLD_STEP
+    )
+    speed = scipy.ndimage.uniform_filter1d(np.gradient(position), 12, mode="nearest")
+    held = scipy.ndimage.binary_opening(speed < 0.25, np.ones(20))
+    level = loudness(target, frame)
+    speaking = level > level.max() - 40
+    n = min(len(held), len(speaking))
+    return (
+        position,
+        held,
+        float((held[:n] & speaking[:n]).sum() / max(1, speaking[:n].sum())),
+    )
+
+
+def follow_timing(audio, position, held, length, peak, rate, seed):
+    rng = np.random.default_rng(seed)
+    x = audio.astype(np.float64)
+    f0, t = pitch(x, rate)
+    sp, ap = np.log(pyworld.cheaptrick(x, f0, t, rate)), pyworld.d4c(x, f0, t, rate)
+    position = np.clip(position, 0, len(f0) - 1)
+    lo = np.floor(position).astype(int)
+    hi = np.minimum(lo + 1, len(f0) - 1)
+    w = position - lo
+    contour = np.where(
+        (f0[lo] > 0) & (f0[hi] > 0),
+        f0[lo] * (1 - w) + f0[hi] * w,
+        f0[np.where(w < 0.5, lo, hi)],
+    )
+    spectrum = sp[lo] * (1 - w[:, None]) + sp[hi] * w[:, None]
+    bins, alpha = np.arange(sp.shape[1]), 2 ** rng.uniform(-0.15, 0.15)
+    y = pyworld.synthesize(
+        np.ascontiguousarray(contour * 2 ** (rng.uniform(-3, 3) / 12)),
+        np.ascontiguousarray(
+            np.exp([np.interp(bins / alpha, bins, row) for row in spectrum])
+        ),
+        np.ascontiguousarray(ap[lo] * (1 - w[:, None]) + ap[hi] * w[:, None]),
+        rate,
+        1000 * WORLD_STEP,
+    )
+    y = fit(y, length) * np.interp(
+        np.arange(length) / rate,
+        np.arange(len(position)) * WORLD_STEP,
+        scipy.ndimage.uniform_filter1d(1.0 - held, 6, mode="nearest"),
+    )
+    return (y * peak / (np.abs(y).max() + 1e-8)).astype(np.float32)
+
+
+class Renditions:
+    def __init__(self, config, device):
+        os.environ["COQUI_TOS_AGREED"] = "1"
+        import librosa
+        import transformers
+        from TTS.api import TTS
+
+        self.config, self.device, self.dtw = config, device, librosa.sequence.dtw
+        self.voice = TTS(config.rendition_model).to(device)
+        self.voices = [
+            s for s in self.voice.speakers or [None] if s is None or s == s.strip()
+        ]
+        self.aligner = (
+            transformers.AutoModel.from_pretrained(config.rendition_aligner)
+            .to(device)
+            .eval()
+        )
+
+    @torch.inference_mode()
+    def speak(self, text, rng):
+        voice = rng.choice(self.voices)
+        with contextlib.redirect_stdout(io.StringIO()):
+            audio = self.voice.tts(text=text, speaker=voice)
+        audio = resample(
+            np.asarray(audio, dtype=np.float32),
+            self.voice.synthesizer.output_sample_rate,
+            self.config.sample_rate,
+        )
+        frame = self.config.sample_rate // 50
+        level = loudness(audio, frame)
+        keep = np.flatnonzero(level > level.max() - 40)
+        return voice, audio[keep[0] * frame : (keep[-1] + 1) * frame]
+
+    @torch.inference_mode()
+    def features(self, audio):
+        hidden = self.aligner(
+            torch.from_numpy(resample(audio, self.config.sample_rate, 16000)).to(
+                self.device
+            )[None],
+            output_hidden_states=True,
+        ).hidden_states[self.config.rendition_layer][0]
+        return torch.nn.functional.normalize(hidden.float(), dim=-1).cpu().numpy()
+
+    def align(self, target, source):
+        cost = 1 - target @ source.T
+        path = self.dtw(
+            C=cost,
+            step_sizes_sigma=np.array([[1, 1], [0, 1], [1, 0]]),
+            weights_add=np.array([0, 0.1, 0.1]),
+        )[1]
+        steps = np.bincount(
+            path[:, 0], weights=path[:, 1], minlength=len(target)
+        ) / np.bincount(path[:, 0], minlength=len(target))
+        return (
+            np.maximum.accumulate(
+                scipy.ndimage.uniform_filter1d(steps, 3, mode="nearest")
+            ),
+            float(cost[path[:, 0], path[:, 1]].mean()),
+        )
+
+
+def rendition_worker(rank, config, todo, world, lock):
+    pool = multiprocessing.get_context("fork").Pool(
+        max(1, (os.cpu_count() or 1) // world)
+    )
+    (config.data_dir / "renditions").mkdir(exist_ok=True)
+    device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
+    with lock:
+        renditions = Renditions(config, device)
+    label = config.rendition_model.rsplit("/", 1)[-1]
+    rng = random.Random(config.seed * 1000 + rank + 500)
+    rejected = 0
+    bar = tqdm(todo[rank::world], desc=f"rendition shards on {device}", position=rank)
+    for name in bar:
+        rows = pq.read_table(
+            config.data_dir / "pairs" / f"{name}.parquet",
+            columns=["uid", "text", "target"],
+        ).to_pylist()
+        jobs = collections.defaultdict(list)
+        for row in rows:
+            target = decode(row["target"])
+            reference = renditions.features(target)
+            for _ in range(config.renditions):
+                for _ in range(config.rendition_tries):
+                    try:
+                        voice, audio = renditions.speak(row["text"], rng)
+                        steps, cost = renditions.align(
+                            reference, renditions.features(audio)
+                        )
+                        position, held, gap = timing(steps, target, config.sample_rate)
+                    except Exception:
+                        rejected += 1
+                        continue
+                    if cost <= config.rendition_cost and gap <= config.rendition_gap:
+                        jobs[row["uid"]].append(
+                            (
+                                f"{label}/{voice}",
+                                pool.apply_async(
+                                    follow_timing,
+                                    (
+                                        audio,
+                                        position,
+                                        held,
+                                        len(target),
+                                        float(np.abs(target).max()),
+                                        config.sample_rate,
+                                        rng.randrange(2**31),
+                                    ),
+                                ),
+                            )
+                        )
+                        break
+                    rejected += 1
+        temporary = config.data_dir / "renditions" / f"{name}.parquet.tmp"
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    dict(
+                        uid=row["uid"],
+                        sources=[
+                            encode(job.get(), config.sample_rate)
+                            for _, job in jobs[row["uid"]]
+                        ],
+                        kinds=[kind for kind, _ in jobs[row["uid"]]],
+                    )
+                    for row in rows
+                ],
+                RENDITION_SCHEMA,
+            ),
+            temporary,
+            row_group_size=ROWS_PER_GROUP,
+        )
+        os.replace(temporary, config.data_dir / "renditions" / f"{name}.parquet")
+        bar.set_postfix(rejected=rejected)
+    pool.close()
+
+
+def export_renditions(config):
+    todo = [
+        name
+        for name in json.loads((config.data_dir / "targets.json").read_text())["shards"]
+        if not (config.data_dir / "renditions" / f"{name}.parquet").exists()
+    ]
+    if config.renditions and todo:
+        world = max(1, torch.cuda.device_count())
+        mp.spawn(
+            rendition_worker,
+            args=(config, todo, world, mp.get_context("spawn").Lock()),
+            nprocs=world,
+        )
+
+
 def envelope(audio, rate):
     hop = rate // 1000
     frames = np.lib.stride_tricks.sliding_window_view(audio, hop * 10)[::hop]
@@ -577,19 +805,29 @@ def pitch_correlation(target, source, rate):
     return float(np.corrcoef(np.log(a[:n][voiced]), np.log(b[:n][voiced]))[0, 1])
 
 
-def audit(config):
-    path = config.data_dir / "audit.json"
+def audit(config, name="pairs", marker="audit.json"):
+    path = config.data_dir / marker
     if path.exists():
         return
     rows = []
-    for file in sorted((config.data_dir / "pairs").glob("*.parquet")):
-        rows += pq.read_table(file, columns=["target", "sources", "kinds"]).to_pylist()
+    for file in sorted((config.data_dir / name).glob("*.parquet")):
+        targets = pq.read_table(
+            config.data_dir / "pairs" / file.name, columns=["uid", "target"]
+        ).to_pydict()
+        targets = dict(zip(targets["uid"], targets["target"]))
+        rows += [
+            dict(row, target=targets[row["uid"]])
+            for row in pq.read_table(
+                file, columns=["uid", "sources", "kinds"]
+            ).to_pylist()
+        ]
         if len(rows) >= config.audit_clips:
             break
     stats = collections.defaultdict(lambda: collections.defaultdict(list))
-    for row in tqdm(rows[: config.audit_clips], desc="auditing pairs"):
+    for row in tqdm(rows[: config.audit_clips], desc=f"auditing {name}"):
         target = decode(row["target"])
         for kind, source in zip(row["kinds"], row["sources"]):
+            kind = kind.split("/")[0]
             source = decode(source)
             stats[kind]["lag_ms"].append(lag_ms(target, source, config.sample_rate))
             stats[kind]["pitch_correlation"].append(
@@ -619,6 +857,9 @@ def build(config):
     export_targets(config)
     export_pairs(config)
     audit(config)
+    export_renditions(config)
+    if config.renditions:
+        audit(config, "renditions", "renditions.json")
 
 
 def load_samples(config):
@@ -635,24 +876,38 @@ class PairStream:
         self.seed = config.seed * 1000 + rank
         self.crop = config.crop_frames * config.hop
 
-    def sample(self, row, rng):
+    def sample(self, row, rng, rendition=False):
         target = decode(row["target"])
         start = rng.randint(0, max(0, len(target) - self.crop)) if rng else 0
         target = target[start : start + self.crop]
-        source = decode(
-            row["sources"][rng.randrange(len(row["sources"])) if rng else 0]
-        )[start : start + self.crop]
+        free = bool(row.get("renditions")) and (
+            rng.random() < self.config.rendition_share if rng else rendition
+        )
+        sources = row["renditions" if free else "sources"]
+        source = decode(sources[rng.randrange(len(sources)) if rng else 0])[
+            start : start + self.crop
+        ]
+        if self.config.identity:
+            source = target
         return dict(
             target=fit(target, self.crop),
             source=fit(source, self.crop),
             samples=len(target),
             speaker=row["speaker_index"],
+            free=int(free),
         )
 
     def read(self, path):
-        return pq.read_table(
-            path, columns=["speaker_index", "target", "sources"]
+        rows = pq.read_table(
+            path, columns=["uid", "speaker_index", "target", "sources"]
         ).to_pylist()
+        extra = self.config.data_dir / "renditions" / path.name
+        if self.config.renditions and extra.exists():
+            found = pq.read_table(extra, columns=["uid", "sources"]).to_pydict()
+            found = dict(zip(found["uid"], found["sources"]))
+            for row in rows:
+                row["renditions"] = found.get(row["uid"])
+        return rows
 
     def batches(self, batch_size):
         items = queue.Queue(maxsize=batch_size * 4)
@@ -672,9 +927,12 @@ class PairStream:
         while True:
             yield collate([items.get() for _ in range(batch_size)])
 
-    def fixed_batches(self, batch_size, count):
+    def fixed_batches(self, batch_size, count, rendition=False):
         items = [
-            self.sample(row, None) for path in self.files for row in self.read(path)
+            self.sample(row, None, rendition)
+            for path in self.files
+            for row in self.read(path)
+            if row.get("renditions") or not rendition
         ][: batch_size * count]
         return [
             collate(items[i : i + batch_size]) for i in range(0, len(items), batch_size)

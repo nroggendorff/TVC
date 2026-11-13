@@ -106,6 +106,9 @@ class Config:
     flutter_weight: float = 0.0
     flutter_size: int = 64
     flutter_hop: int = 8
+    content_weight: float = 0.0
+    content_model: str = "microsoft/wavlm-base-plus"
+    content_layers: tuple[int, ...] = (8, 9, 10)
     train_decoder: bool = False
     decoder_init: str = ""
     real_audio: bool = False

@@ -603,6 +603,49 @@ class MelLoss(nn.Module):
             return total / len(self.sizes)
 
 
+class ContentLoss(nn.Module):
+    rate = 16000
+
+    def __init__(self, config):
+        super().__init__()
+        self.layers = config.content_layers
+        self.scale = self.rate / config.sample_rate
+        self.resample = torchaudio.transforms.Resample(config.sample_rate, self.rate)
+        self.model = (
+            transformers.AutoModel.from_pretrained(config.content_model)
+            .eval()
+            .requires_grad_(False)
+        )
+        self.stride, self.field = 1, 1
+        for kernel, stride in zip(
+            self.model.config.conv_kernel, self.model.config.conv_stride
+        ):
+            self.field += (kernel - 1) * self.stride
+            self.stride *= stride
+
+    def features(self, audio, lengths):
+        with torch.autocast(audio.device.type, enabled=False):
+            x = self.resample(audio.float())
+        steps = torch.arange(x.shape[1], device=x.device)
+        x = x * (steps[None] < lengths[:, None] * self.scale)
+        hidden = self.model(x, output_hidden_states=True).hidden_states
+        return [hidden[i].float() for i in self.layers]
+
+    def forward(self, prediction, target, lengths):
+        with torch.no_grad():
+            targets = self.features(target, lengths)
+        outputs = self.features(prediction, lengths)
+        ends = (
+            torch.arange(outputs[0].shape[1], device=prediction.device) * self.stride
+            + self.field
+        )
+        mask = (ends[None] <= lengths[:, None] * self.scale).float()
+        return sum(
+            ((1 - F.cosine_similarity(a, b, dim=-1)) * mask).sum() / mask.sum()
+            for a, b in zip(outputs, targets)
+        ) / len(self.layers)
+
+
 class PeriodDiscriminator(nn.Module):
     def __init__(self, period):
         super().__init__()

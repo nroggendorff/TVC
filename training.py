@@ -21,6 +21,7 @@ from dataset import PairStream, load_samples
 from model import (
     AudioDiscriminator,
     Codec,
+    ContentLoss,
     MelLoss,
     Pitch,
     Stream,
@@ -58,6 +59,9 @@ class Trainer:
         self.speakers = json.loads((config.data_dir / "speakers.json").read_text())
         self.codec = Codec(config).to(self.device)
         self.mel = MelLoss(config).to(self.device)
+        self.content = (
+            ContentLoss(config).to(self.device) if config.content_weight else None
+        )
         self.pitch = Pitch(config)
         self.seam_window = torch.hann_window(config.seam_size, device=self.device)
         self.flutter_window = torch.hann_window(config.flutter_size, device=self.device)
@@ -690,6 +694,10 @@ class Trainer:
         if self.config.flutter_weight:
             losses["flutter"] = self.flutter(audio, reference, lengths)
             loss = loss + self.config.flutter_weight * losses["flutter"]
+        if self.content is not None:
+            with self.autocast():
+                losses["content"] = self.content(audio, reference, lengths)
+            loss = loss + self.config.content_weight * losses["content"]
         if self.config.contour:
             found = self.intonation(model, batch, source, speaker, valid, free)
             losses["contour"], losses["voicing"] = found["contour"], found["voicing"]
@@ -791,6 +799,11 @@ class Trainer:
             val["seams"].append(self.seams(audio, lengths).item())
             val["clicks"].append(self.clicks(audio, reference, lengths).item())
             val["flutter"].append(self.flutter(audio, reference, lengths).item())
+            if self.content is not None:
+                with self.autocast():
+                    val["content"].append(
+                        self.content(audio, reference, lengths).item()
+                    )
             if self.config.contour:
                 for key, value in self.intonation(
                     model, batch, source, speaker, valid, free
